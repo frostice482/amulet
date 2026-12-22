@@ -1126,7 +1126,10 @@ function Big:arrow(arrows, other)
         if self.number == 2 then
             return Big:create(4)
         end
-        self:arrow(arrows - 1, self)
+        if not self:isFinite() then
+            -- The lower operation can raise on a non-finite base.
+            self:arrow(arrows - 1, self)
+        end
     end
 
     local limit_plus = Big:max_for_op(arrows+1)
