@@ -595,6 +595,30 @@ function Big:sub(other)
     return B.NEG_ONE;
 end
 
+-- Exponents in [308, MAX_SAFE_INTEGER) are already normalized at layer one.
+local function from_layer_one(exponent)
+    local value = Big:new({exponent, 1}, 1, true)
+    value.asize = 2
+    value.number = exponent > R.LOG_MAX_VALUE and R.POSITIVE_INFINITY or math.pow(10, exponent)
+    return value
+end
+
+local function native_log10(value)
+    local number = value.number
+    if number > 0 and number <= R.MAX_SAFE_INTEGER then
+        return math.log10(number)
+    end
+    if value.asize ~= 2 or value.sign ~= 1 or value._nan or value._inf then return end
+    local arr = bigs[value]
+    local exponent = rawget(arr, 1)
+    if type(exponent) == "number" and exponent >= R.LOG_MAX_SAFE_INTEGER
+        and exponent < R.MAX_SAFE_INTEGER and rawget(arr, 2) == 1
+        and getmetatable(arr) == nil and next(arr) == 1
+        and next(arr, 1) == 2 and next(arr, 2) == nil then
+        return exponent
+    end
+end
+
 --- @param other t.Omega.Parsable
 --- @return t.Omega
 function Big:div(other)
@@ -637,23 +661,17 @@ function Big:div(other)
         end
     end
 
+    local left, right = native_log10(self), native_log10(other)
+    if left and right then
+        local exponent = left - right
+        if exponent > -R.MAX_SAFE_INTEGER and exponent < R.MAX_SAFE_INTEGER then
+            if exponent < 308 then
+                return Big:create(math.pow(10, exponent))
+            end
+            return from_layer_one(exponent)
+        end
+    end
     return self:log10():sub(other:log10()):pow10()
-end
-
-local function native_log10(value)
-    local number = value.number
-    if number > 0 and number <= R.MAX_SAFE_INTEGER then
-        return math.log10(number)
-    end
-    if value.asize ~= 2 or value.sign ~= 1 or value._nan or value._inf then return end
-    local arr = bigs[value]
-    local exponent = rawget(arr, 1)
-    if type(exponent) == "number" and exponent >= R.LOG_MAX_SAFE_INTEGER
-        and exponent < R.MAX_SAFE_INTEGER and rawget(arr, 2) == 1
-        and getmetatable(arr) == nil and next(arr) == 1
-        and next(arr, 1) == 2 and next(arr, 2) == nil then
-        return exponent
-    end
 end
 
 --- @param other t.Omega.Parsable
@@ -698,7 +716,7 @@ function Big:mul(other)
     if left and right then
         local exponent = left + right
         if exponent >= 308 and exponent < R.MAX_SAFE_INTEGER then
-            return Big:new({exponent, 1})
+            return from_layer_one(exponent)
         end
     end
     return self:log10():add(other:log10()):pow10();
@@ -807,7 +825,7 @@ function Big:pow(other)
     if logarithm and other.number > 1 and other.number <= R.MAX_SAFE_INTEGER then
         local exponent = logarithm * other.number
         if exponent >= 308 and exponent < R.MAX_SAFE_INTEGER then
-            return Big:new({exponent, 1})
+            return from_layer_one(exponent)
         end
     end
     return self:log10():mul(other):pow10();
