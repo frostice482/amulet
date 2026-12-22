@@ -640,6 +640,22 @@ function Big:div(other)
     return self:log10():sub(other:log10()):pow10()
 end
 
+local function native_log10(value)
+    local number = value.number
+    if number > 0 and number <= R.MAX_SAFE_INTEGER then
+        return math.log10(number)
+    end
+    if value.asize ~= 2 or value.sign ~= 1 or value._nan or value._inf then return end
+    local arr = bigs[value]
+    local exponent = rawget(arr, 1)
+    if type(exponent) == "number" and exponent >= R.LOG_MAX_SAFE_INTEGER
+        and exponent < R.MAX_SAFE_INTEGER and rawget(arr, 2) == 1
+        and getmetatable(arr) == nil and next(arr) == 1
+        and next(arr, 1) == 2 and next(arr, 2) == nil then
+        return exponent
+    end
+end
+
 --- @param other t.Omega.Parsable
 --- @return t.Omega
 function Big:mul(other)
@@ -678,6 +694,13 @@ function Big:mul(other)
         return self:max(other)
     end
 
+    local left, right = native_log10(self), native_log10(other)
+    if left and right then
+        local exponent = left + right
+        if exponent >= 308 and exponent < R.MAX_SAFE_INTEGER then
+            return Big:new({exponent, 1})
+        end
+    end
     return self:log10():add(other:log10()):pow10();
 end
 
@@ -780,6 +803,13 @@ function Big:pow(other)
         return self:max(other);
     end
 
+    local logarithm = native_log10(self)
+    if logarithm and other.number > 1 and other.number <= R.MAX_SAFE_INTEGER then
+        local exponent = logarithm * other.number
+        if exponent >= 308 and exponent < R.MAX_SAFE_INTEGER then
+            return Big:new({exponent, 1})
+        end
+    end
     return self:log10():mul(other):pow10();
 end
 
