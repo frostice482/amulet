@@ -606,7 +606,8 @@ end
 local function native_log10(value)
     local number = value.number
     if number > 0 and number <= R.MAX_SAFE_INTEGER then
-        return math.log10(number)
+        if value.asize == 1 then return math.log10(number) end
+        return
     end
     if value.asize ~= 2 or value.sign ~= 1 or value._nan or value._inf then return end
     local arr = bigs[value]
@@ -708,16 +709,18 @@ function Big:mul(other)
     if (other._inf) then
         return other
     end
-    if (self:max(other):gt(B.EE_MAX_SAFE_INTEGER)) then
-        return self:max(other)
-    end
 
-    local left, right = native_log10(self), native_log10(other)
-    if left and right then
+    local left = native_log10(self)
+    local right = left and native_log10(other)
+    if right then
         local exponent = left + right
         if exponent >= 308 and exponent < R.MAX_SAFE_INTEGER then
             return from_layer_one(exponent)
         end
+    end
+    local largest = self:max(other)
+    if largest:gt(B.EE_MAX_SAFE_INTEGER) then
+        return largest
     end
     return self:log10():add(other:log10()):pow10();
 end
