@@ -49,16 +49,16 @@ _G.Big = Big
 --- @type table<string, t.Omega>
 B = {}
 
--- prevent multiple allocation of same number at a frame
 --- @class _t.OmegaCache
---- @field list table<number, t.Omega> persisting list
---- @field current table<number, t.Omega> created omegas in this frame, move to old on next frame
---- @field old table<number, t.Omega> created omegas in previous frame, cleared on next frame
+--- @field list table<number|string, t.Omega> shared constants
+--- @field current table<number, t.Omega|false>? recent numbers, cleared by love.update
 local caches = {
     list = {},
-    current = {},
-    currentcount = {},
 }
+local current_mt = {__index = caches.list}
+caches.current = setmetatable({}, current_mt)
+local current_count = 0
+local current_limit = 4096
 
 Big.caches = caches
 
@@ -119,14 +119,23 @@ end
 --- @return t.Omega
 function Big:create(input, sign)
     if type(input) == "number" then
-        local obj = caches.list[input]
-        if obj then return obj end
+        local current = caches.current
+        local previous = current[input]
+        if previous then return previous end
         if input ~= input then return B.NaN end
 
-        obj = caches.current[input] or Big:new({input}, input < 0 and -1 or 1)
-        caches.currentcount[input] = (caches.currentcount[input] or 0) + 1
-        if caches.currentcount[input] > 50 then
-            caches.list[input] = obj
+        local obj = Big:new({input}, input < 0 and -1 or 1)
+        if previous == nil then
+            if current_count >= current_limit then
+                current = setmetatable({}, current_mt)
+                caches.current = current
+                current_count = 0
+            end
+            -- Retain an object only after the same input has appeared twice.
+            current[input] = false
+            current_count = current_count + 1
+        else
+            current[input] = obj
         end
 
         return obj
@@ -433,8 +442,18 @@ end
 --- @param target? number[]
 --- @return number[]
 function Big:clone_array(target)
+    local source = bigs[self]
+    if not target and getmetatable(source) == nil then
+        local first, value = next(source)
+        if first == 1 then
+            local second, layer = next(source, first)
+            if second == nil then return {value} end
+            if second == 2 and next(source, second) == nil then return {value, layer} end
+        end
+    end
+
     if not target then target = {} end
-    for i, j in pairs(bigs[self]) do
+    for i, j in pairs(source) do
         target[i] = j
     end
     setmetatable(target, getmetatable(bigs[self]))
@@ -586,6 +605,31 @@ function Big:sub(other)
     return B.NEG_ONE;
 end
 
+-- Exponents in [308, MAX_SAFE_INTEGER) are already normalized at layer one.
+local function from_layer_one(exponent)
+    local value = Big:new({exponent, 1}, 1, true)
+    value.asize = 2
+    value.number = exponent > R.LOG_MAX_VALUE and R.POSITIVE_INFINITY or math.pow(10, exponent)
+    return value
+end
+
+local function native_log10(value)
+    local number = value.number
+    if number > 0 and number <= R.MAX_SAFE_INTEGER then
+        if value.asize == 1 then return math.log10(number) end
+        return
+    end
+    if value.asize ~= 2 or value.sign ~= 1 or value._nan or value._inf then return end
+    local arr = bigs[value]
+    local exponent = rawget(arr, 1)
+    if type(exponent) == "number" and exponent >= R.LOG_MAX_SAFE_INTEGER
+        and exponent < R.MAX_SAFE_INTEGER and rawget(arr, 2) == 1
+        and getmetatable(arr) == nil and next(arr) == 1
+        and next(arr, 1) == 2 and next(arr, 2) == nil then
+        return exponent
+    end
+end
+
 --- @param other t.Omega.Parsable
 --- @return t.Omega
 function Big:div(other)
@@ -628,6 +672,16 @@ function Big:div(other)
         end
     end
 
+    local left, right = native_log10(self), native_log10(other)
+    if left and right then
+        local exponent = left - right
+        if exponent > -R.MAX_SAFE_INTEGER and exponent < R.MAX_SAFE_INTEGER then
+            if exponent < 308 then
+                return Big:create(math.pow(10, exponent))
+            end
+            return from_layer_one(exponent)
+        end
+    end
     return self:log10():sub(other:log10()):pow10()
 end
 
@@ -665,10 +719,19 @@ function Big:mul(other)
     if (other._inf) then
         return other
     end
-    if (self:max(other):gt(B.EE_MAX_SAFE_INTEGER)) then
-        return self:max(other)
-    end
 
+    local left = native_log10(self)
+    local right = left and native_log10(other)
+    if right then
+        local exponent = left + right
+        if exponent >= 308 and exponent < R.MAX_SAFE_INTEGER then
+            return from_layer_one(exponent)
+        end
+    end
+    local largest = self:max(other)
+    if largest:gt(B.EE_MAX_SAFE_INTEGER) then
+        return largest
+    end
     return self:log10():add(other:log10()):pow10();
 end
 
@@ -771,6 +834,13 @@ function Big:pow(other)
         return self:max(other);
     end
 
+    local logarithm = native_log10(self)
+    if logarithm and other.number > 1 and other.number <= R.MAX_SAFE_INTEGER then
+        local exponent = logarithm * other.number
+        if exponent >= 308 and exponent < R.MAX_SAFE_INTEGER then
+            return from_layer_one(exponent)
+        end
+    end
     return self:log10():mul(other):pow10();
 end
 
@@ -1087,7 +1157,10 @@ function Big:arrow(arrows, other)
         if self.number == 2 then
             return Big:create(4)
         end
-        self:arrow(arrows - 1, self)
+        if not self:isFinite() then
+            -- The lower operation can raise on a non-finite base.
+            self:arrow(arrows - 1, self)
+        end
     end
 
     local limit_plus = Big:max_for_op(arrows+1)
@@ -1242,32 +1315,32 @@ end
 --- @return number
 function Big:_to_number()
     local arr = bigs[self]
-    if self.sign == -1 then return -1 * self:neg():_to_number() end
-
+    local sign = self.sign == -1 and -1 or 1
+    local asize = self.asize
     local a1 = arr[1] or 0
+    if asize == 1 then
+        return sign * a1
+    end
+
     local a2 = arr[2] or 0
     local a3 = arr[3] or 0
-
-    if self.asize == 1 then
-        return a1
+    if asize >= 2 and ((a2 >= 2) or (a2 == 1) and (a1 > R.LOG_MAX_VALUE)) then
+        return sign * R.POSITIVE_INFINITY
     end
-    if self.asize >= 2 and ((a2 >= 2) or (a2 == 1) and (a1 > R.LOG_MAX_VALUE)) then
-        return R.POSITIVE_INFINITY;
+    if asize >= 3 and ((a1 >= 3) or (a2 >= 1) or (a3 >= 1)) then
+        return sign * R.POSITIVE_INFINITY
     end
-    if self.asize >= 3 and ((a1 >= 3) or (a2 >= 1) or (a3 >= 1)) then
-        return R.POSITIVE_INFINITY;
-    end
-    if self.asize >= 4 and ((a1 > 1) or (a2 >= 1) or (a3 >= 1)) then
+    if asize >= 4 and ((a1 > 1) or (a2 >= 1) or (a3 >= 1)) then
         for i, v in pairs(arr) do
             if arr[i] > 0 and i > 4 then
-                return R.POSITIVE_INFINITY;
+                return sign * R.POSITIVE_INFINITY
             end
         end
     end
     if (a2==1) then
-        return math.pow(10,a1);
+        return sign * math.pow(10,a1)
     end
-    return a1;
+    return sign * a1
 end
 
 function Big:to_number()
@@ -1601,8 +1674,10 @@ for i,v in pairs(R) do
     B[i] = Big:create(v)
     if v == v then
         caches.list[v] = B[i]
+        caches.current[v] = nil
     end
 end
+current_count = 0
 
 B.LOMEGA = Big:create(0.56714329040978387299997)
 B.SLOGLIM = Big:create("10^^^" .. R.MAX_SAFE_INTEGER)
@@ -1617,8 +1692,8 @@ local nextclear = 0
 local update = love.update
 function love.update(...)
     if G.TIMERS.REAL > nextclear or G.TIMERS.REAL < nextclear - 2 then
-        caches.current = {}
-        caches.currentcount = {}
+        caches.current = setmetatable({}, current_mt)
+        current_count = 0
         nextclear = G.TIMERS.REAL + 1
     end
 
