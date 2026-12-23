@@ -442,8 +442,18 @@ end
 --- @param target? number[]
 --- @return number[]
 function Big:clone_array(target)
+    local source = bigs[self]
+    if not target and getmetatable(source) == nil then
+        local first, value = next(source)
+        if first == 1 then
+            local second, layer = next(source, first)
+            if second == nil then return {value} end
+            if second == 2 and next(source, second) == nil then return {value, layer} end
+        end
+    end
+
     if not target then target = {} end
-    for i, j in pairs(bigs[self]) do
+    for i, j in pairs(source) do
         target[i] = j
     end
     setmetatable(target, getmetatable(bigs[self]))
